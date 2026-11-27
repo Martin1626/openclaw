@@ -1,0 +1,8 @@
+# Runtime files on the server: credentials, state, locks, server address.
+session.json
+session.json.lock
+.session.json.tmp-*
+reminder-state.json
+sync.lock
+login-ssh.txt
+__pycache__/

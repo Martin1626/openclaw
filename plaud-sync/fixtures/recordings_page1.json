@@ -1,0 +1,23 @@
+{
+  "status": 0,
+  "data": {
+    "next_cursor": "cursor-2",
+    "items": [
+      {
+        "file_id": "of_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "node_id": "node-a",
+        "parent_id": "fo_11111111111111111111111111111111",
+        "name": "11-26 Projekt X: porada",
+        "duration_ms": 3725000,
+        "created_at_show_ms": 1795680000000,
+        "updated_at_show_ms": 1795683600000,
+        "parent_folder": {"folder_id": "fo_11111111111111111111111111111111", "name": "Projekty", "system_folder_type": 0},
+        "status": 0,
+        "version_ms": 1795683600000,
+        "file_transcription_status": 1,
+        "file_task_status": 0,
+        "safe_scan": 0
+      }
+    ]
+  }
+}

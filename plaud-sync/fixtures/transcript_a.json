@@ -1,0 +1,4 @@
+[
+  {"segment_uid": "s1", "start_time": 0, "end_time": 4000, "content": "Dobrý den, začneme.", "speaker": "Řečník 1", "original_speaker": "Speaker 1"},
+  {"segment_uid": "s2", "start_time": 4000, "end_time": 9000, "content": "Souhlasím.", "speaker": "Řečník 2", "original_speaker": "Speaker 2"}
+]

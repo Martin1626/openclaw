@@ -1,0 +1,12 @@
+{
+  "status": 0,
+  "data": {
+    "workspace_token": "eyJ0ZXN0IjoibmV3LXdvcmtzcGFjZSJ9.eyJmYWtlIjoid3MifQ.c2lnLXdz",
+    "expires_in": 86400,
+    "wt_expires_at": 1795786400,
+    "refresh_token": "eyJ0ZXN0IjoibmV3LXJlZnJlc2gifQ.eyJmYWtlIjoicmVmcmVzaCJ9.c2lnLXJm",
+    "refresh_expires_in": 2592000,
+    "refresh_expires_at": 1797000000,
+    "version_tag": "fixture"
+  }
+}

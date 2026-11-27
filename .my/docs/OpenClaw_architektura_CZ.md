@@ -527,11 +527,11 @@ deterministická vrstva linking enrichment **uvnitř kontejneru** přes `docker 
 │  │                               │    │                           │     │
 │  │  systemd: plaud-sync.timer    │    │  ┌─────────────────────┐  │     │
 │  │  ↓ (každých 10 min)           │    │  │ plaud_link_enrich.py│  │     │
-│  │  plaud-sync.py                │    │  │ (Python, layer A)   │  │     │
+│  │  plaud_sync.py (API v4)       │    │  │ (Python, layer A)   │  │     │
 │  │                               │    │  │                     │  │     │
-│  │  1. /file/simple/web ────────────────────────►              │  │     │
-│  │  2. /filetag/        ────────────────────────►              │  │     │
-│  │  3. /file/detail/{id}─────────► api.plaud.ai│              │  │     │
+│  │  1. v4/recordings/all ───────────────────────►              │  │     │
+│  │  2. v4/files/detail/{id} ────► api-euc1.plaud.ai            │  │     │
+│  │  3. S3 presigned obsah        │    │  │                     │  │     │
 │  │  4. zápis .md do vault        │    │  │                     │  │     │
 │  │  5. docker exec ───────────────────►│ --files <changed>   │  │     │
 │  │     (po každém cyklu)         │    │  │                     │  │     │
@@ -581,9 +581,11 @@ zůstávají nedotčené (enrichment sahá pouze do vyhrazených bloků).
 
 | Soubor | Umístění | Účel |
 |---|---|---|
-| `plaud-sync.py` | host: `/home/deploy/openclaw/plaud-sync/` | Sync script (systemd) |
-| `plaud-sync.timer/.service` | host: `~/.config/systemd/user/` | Plánování (10 min) |
-| `.env` | host: `/home/deploy/openclaw/plaud-sync/` | `PLAUD_TOKEN` (JWT, ~10 měs.), `PLAUD_API_DOMAIN` |
+| `plaud_sync.py`, `plaud_api.py`, `logscrub.py` | repo: `plaud-sync/` → host: `/home/deploy/openclaw/plaud-sync/` | Sync, v4 klient se session, scrubber logů (testy: `pytest` v `plaud-sync/`) |
+| `plaud-sync.timer/.service` | host: `~/.config/systemd/user/` | Plánování (10 min), `ExecStart` → `plaud_sync.py` |
+| `session.json` (+ `.lock`) | host: `/home/deploy/openclaw/plaud-sync/` | Workspace token (24 h) + rotující refresh token (30 dní od loginu), 0600, kontejner ji nevidí |
+| `reminder-state.json` | host: `/home/deploy/openclaw/plaud-sync/` | Které připomínky loginu už odešly |
+| `authorized_keys` (klíč `plaud-login`) | host: `~deploy/.ssh/` | Klíč z notebooku omezený jen na `plaud_sync.py login` |
 | `plaud_link_enrich.py` | container: `/home/node/.openclaw/workspace/scripts/` | Deterministický enrichment |
 | `projects.json` | vault: `Inbox/Plaud/` | Mapping `název projektu → project tag` |
 | `linking-map.json` | vault: `Inbox/Plaud/` | Mapping `project tag → related MOC/poznámky` |
@@ -610,8 +612,21 @@ container: /home/node/.openclaw/workspace/vault/Inbox/Plaud/FHB/<file>.md
 ### Detekce nových / smazaných záznamů
 
 - **Nový/změněný** detekován porovnáním `version_ms` z Plaud API se `.plaud-state.json`.
-- **Trashed/removed** v Plaud → `.md` soubor se z vault smaže (a state entry odebere).
-- **Folder change** → `.md` soubor se přesune do nové podsložky (zachová ruční poznámky).
+  Klíč stavu = 32hex ID z v3; v4 `file_id` je `of_`/`f_` + stejné hex.
+- **Chybí v seznamu** → poznámka se **nemaže**, ve stavu dostane `missing_since` (endpoint koše ve v4 neznáme).
+- **Jakákoli chyba API** (body `status != 0`, HTTP chyba, neúplné stránkování) → běh končí dřív, než sáhne na vault.
+  Incident 26. 11. 2026: v3 skript četl chybovou odpověď jako prázdný seznam a smazal 808 poznámek.
+- **Folder change / přejmenování** → nová poznámka se zapíše atomicky, „Moje poznámky“ se berou ze staré cesty, pak se stará odstraní.
+- Selhané stažení obsahu nebo detail bez přepisu → poznámka zůstane beze změny, zkusí se příště.
+- Názvy souborů v3 po přesunu do složky nesou čas v UTC (chyba v3, 414 poznámek); nový sync je nepřejmenovává, opraví se při další změně nahrávky.
+
+### Přihlášení k Plaud (jednou za 30 dní)
+
+Telegram (bot `reporter`) pošle 5, 2 a 1 den předem postup: anonymní okno → `web.plaud.ai` → v konzoli
+`copy(...)` → okno zavřít bez odhlášení → ve Windows PowerShellu
+`Get-Clipboard | ssh -i $HOME\.ssh\id_ed25519_plaud_login <ssh argumenty z plaud-sync/login-ssh.txt na serveru>`
+(Telegram posílá příkaz už s doplněnou adresou).
+Token jde ze schránky rovnou na server, do LLM ani do kontejneru se nedostane. Stav: `python3 plaud_sync.py status`.
 
 ### Přidání nového projektu (pro Claudii)
 

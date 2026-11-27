@@ -1,0 +1,23 @@
+{
+  "status": 0,
+  "data": {
+    "next_cursor": "",
+    "items": [
+      {
+        "file_id": "f_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "node_id": "node-b",
+        "parent_id": "fo_22222222222222222222222222222222",
+        "name": "Nezařazená nahrávka",
+        "duration_ms": 65000,
+        "created_at_show_ms": 1795600000000,
+        "updated_at_show_ms": 1795600000000,
+        "parent_folder": {"folder_id": "fo_22222222222222222222222222222222", "name": "Recordings", "system_folder_type": 1},
+        "status": 0,
+        "version_ms": 1795600000000,
+        "file_transcription_status": null,
+        "file_task_status": 0,
+        "safe_scan": 0
+      }
+    ]
+  }
+}

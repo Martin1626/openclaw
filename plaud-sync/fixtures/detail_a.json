@@ -1,0 +1,56 @@
+{
+  "status": 0,
+  "data": {
+    "node": {
+      "version_ms": 1795683600000
+    },
+    "meta": {
+      "file_id": "of_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "duration": 3725000,
+      "size_bytes": 0,
+      "timezone_iana": "Europe/Prague"
+    },
+    "objects": [
+      {
+        "object_type": "AUDIO",
+        "object_id": "obj-audio",
+        "content_id": "c-audio",
+        "content_url": "https://fixture-bucket.s3-accelerate.amazonaws.com/audio?X-Amz-Signature=fake",
+        "mime_type": "audio/opus",
+        "object_size": 1234,
+        "version_ms": 1
+      },
+      {
+        "object_type": "TRANSCRIPT",
+        "object_id": "obj-tr",
+        "content_id": "c-tr",
+        "content_url": "https://fixture-bucket.s3-accelerate.amazonaws.com/transcript?X-Amz-Signature=fake",
+        "mime_type": "application/json",
+        "object_size": 0,
+        "version_ms": 2
+      },
+      {
+        "object_type": "SUMMARY",
+        "object_id": "obj-sum",
+        "content_id": "c-sum",
+        "content_url": "https://fixture-bucket.s3-accelerate.amazonaws.com/summary?X-Amz-Signature=fake",
+        "mime_type": "text/markdown",
+        "object_size": 0,
+        "version_ms": 3
+      },
+      {
+        "object_type": "OUTLINE",
+        "object_id": "obj-outline",
+        "content_id": "c-outline",
+        "content_url": "https://fixture-bucket.s3-accelerate.amazonaws.com/outline?X-Amz-Signature=fake",
+        "mime_type": "text/vnd.plaud.outline+json",
+        "object_size": 0,
+        "version_ms": 4
+      }
+    ],
+    "task": {
+      "in_progress_tasks": [],
+      "finished_unread_tasks": []
+    }
+  }
+}
