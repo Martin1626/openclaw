@@ -24,3 +24,9 @@ def test_bearer_ws_id_and_presigned_url_are_masked():
     assert "opaque-value" not in out
     assert "ws_Ab12cd" not in out
     assert "deadbeef" not in out and "amazonaws" not in out
+
+
+def test_plaud_cookies_and_session_keys_are_masked():
+    out = scrub('Cookie: pld_urt=abc123def; pld_ut=ut-value {"user_refresh_token": "u1", "ws_refresh_token": "w1"}')
+    for secret in ("abc123def", "ut-value", '"u1"', '"w1"'):
+        assert secret not in out

@@ -18,12 +18,18 @@ def fixture_json(name):
     return json.loads((FIXTURES / name).read_text(encoding="utf-8"))
 
 
+class FakeCookie:
+    def __init__(self, name, value, expires=None):
+        self.name, self.value, self.expires = name, value, expires
+
+
 class FakeResponse:
-    def __init__(self, status_code=200, payload=None, content=b"", headers=None):
+    def __init__(self, status_code=200, payload=None, content=b"", headers=None, cookies=None):
         self.status_code = status_code
         self._payload = payload
         self.content = content
         self.headers = headers or {}
+        self.cookies = cookies or []
 
     def json(self):
         if self._payload is None:
@@ -75,17 +81,35 @@ class FakeContentSession:
         pass
 
 
+OLD_URT = "fixture-old-user-refresh-token-0001"
+NEW_URT = "fixture-new-user-refresh-token-0002"
+
+
 def valid_session(**over):
     s = {
         "ws_id": "ws_fixture0001",
         "api_domain": "https://api-euc1.plaud.ai",
-        "refresh_token": "eyJ0ZXN0Ijoib2xkLXJlZnJlc2gifQ.eyJmYWtlIjoib2xkIn0.c2lnLW9sZA",
-        "refresh_expires_at": NOW + 20 * 86400,
+        "user_refresh_token": OLD_URT,
+        "login_expires_at": NOW + 20 * 86400,
+        "ws_refresh_token": "eyJ0ZXN0Ijoib2xkLXJlZnJlc2gifQ.eyJmYWtlIjoib2xkIn0.c2lnLW9sZA",
         "workspace_token": "eyJ0ZXN0Ijoib2xkLXdzIn0.eyJmYWtlIjoib2xkd3MifQ.c2lnLW93",
         "wt_expires_at": NOW + 3600,
     }
     s.update(over)
     return s
+
+
+def exchange_ok(urt_expires=NOW + 25 * 86400):
+    """refresh-user-token answer: status 0 + Set-Cookie pld_ut / rotated pld_urt / pld_vtag."""
+    return FakeResponse(
+        200,
+        {"status": 0, "msg": "success"},
+        cookies=[
+            FakeCookie("pld_ut", "fixture-user-token-24h", NOW + 86400),
+            FakeCookie("pld_urt", NEW_URT, urt_expires),
+            FakeCookie("pld_vtag", "fixture-vtag", NOW + 30 * 86400),
+        ],
+    )
 
 
 @pytest.fixture

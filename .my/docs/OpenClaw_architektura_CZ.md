@@ -583,7 +583,7 @@ zůstávají nedotčené (enrichment sahá pouze do vyhrazených bloků).
 |---|---|---|
 | `plaud_sync.py`, `plaud_api.py`, `logscrub.py` | repo: `plaud-sync/` → host: `/home/deploy/openclaw/plaud-sync/` | Sync, v4 klient se session, scrubber logů (testy: `pytest` v `plaud-sync/`) |
 | `plaud-sync.timer/.service` | host: `~/.config/systemd/user/` | Plánování (hourly), `ExecStart` → `plaud_sync.py` |
-| `session.json` (+ `.lock`) | host: `/home/deploy/openclaw/plaud-sync/` | Workspace token (24 h) + rotující refresh token (30 dní od loginu), 0600, kontejner ji nevidí |
+| `session.json` (+ `.lock`) | host: `/home/deploy/openclaw/plaud-sync/` | `pld_urt` (rotuje, 30 dní od loginu) + workspace token (24 h) a jeho refresh, 0600, kontejner ji nevidí |
 | `reminder-state.json` | host: `/home/deploy/openclaw/plaud-sync/` | Které připomínky loginu už odešly |
 | `authorized_keys` (klíč `plaud-login`) | host: `~deploy/.ssh/` | Klíč z notebooku omezený jen na `plaud_sync.py login` |
 | `plaud_link_enrich.py` | container: `/home/node/.openclaw/workspace/scripts/` | Deterministický enrichment |
@@ -622,11 +622,20 @@ container: /home/node/.openclaw/workspace/vault/Inbox/Plaud/FHB/<file>.md
 
 ### Přihlášení k Plaud (jednou za 30 dní)
 
-Telegram (bot `reporter`) pošle 5, 2 a 1 den předem postup: anonymní okno → `web.plaud.ai` → v konzoli
-`copy(...)` → okno zavřít bez odhlášení → ve Windows PowerShellu
+Telegram (bot `reporter`) pošle 5, 2 a 1 den předem postup: anonymní okno → `web.plaud.ai` →
+F12 → Application → Cookies → hodnota cookie `pld_urt` do schránky → okno zavřít bez odhlášení →
+ve Windows PowerShellu
 `Get-Clipboard | ssh -i $HOME\.ssh\id_ed25519_plaud_login <ssh argumenty z plaud-sync/login-ssh.txt na serveru>`
 (Telegram posílá příkaz už s doplněnou adresou).
-Token jde ze schránky rovnou na server, do LLM ani do kontejneru se nedostane. Stav: `python3 plaud_sync.py status`.
+Hodnota jde ze schránky rovnou na server, do LLM ani do kontejneru se nedostane. Stav: `python3 plaud_sync.py status`.
+
+Proč `pld_urt` (incident 28. 11. 2026): workspace tokeny jsou odvozené od uživatelského `pld_ut` (24 h).
+Když `pld_ut` vyprší, Plaud workspace řetěz zneplatní (`-419`, refresh `-420 re-exchange required`).
+Sync proto při `-420` (a při `-419`, když neprojde workspace refresh) dělá výměnu jako web:
+`POST /auth/refresh-user-token` s cookie `pld_urt` → nové `pld_ut`, rotovaná `pld_urt`, `pld_vtag` →
+`POST /user-app/auth/workspace/token/{ws}` → nový workspace pár. Konec přihlášení = `Expires` cookie `pld_urt`
+(30 dní od webového loginu, obnova ho neprodlužuje). Sync, který padá z jiného důvodu déle než 3 h,
+hlásí Telegram jednou denně.
 
 ### Přidání nového projektu (pro Claudii)
 

@@ -1,11 +1,17 @@
-"""Plaud API v4 client with a rotating workspace session.
+"""Plaud API v4 client with a rotating two-level session.
 
-Session model (Plaud 4.0): data is read with a 24 h workspace token; a refresh
-token (absolute lifetime 30 days from the web login) mints a new pair. Every
-refresh rotates the refresh token, so the new pair must be persisted before
-anything else happens, and one refresh token must never be used twice. The
-session file is therefore rewritten atomically and every read-refresh-write
-cycle runs under an exclusive file lock.
+Session model (Plaud 4.0, verified 2026-11-28 against the web bundle and live):
+  * user level: cookie `pld_ut` (24 h) and `pld_urt` (user refresh token, fixed
+    30 days from the web login; renewal does not extend it);
+  * workspace level: workspace token (24 h) + workspace refresh token, derived
+    from `pld_ut`. Once `pld_ut` expires Plaud revokes the workspace chain:
+    -419 on the token, -420 "re-exchange required" on the refresh.
+Like the web: refresh the workspace pair; on -419 try that and fall back to a
+re-exchange; on -420 re-exchange directly: `pld_urt` -> new `pld_ut` (+ rotated
+`pld_urt`, `pld_vtag`) -> new workspace pair. Every renewal rotates a refresh
+token, so the session is persisted atomically right away, and every
+read-renew-write cycle runs under an exclusive file lock (a refresh token is
+never used twice).
 
 All Plaud responses are HTTP 200 with a body `status`; only `status == 0` is
 success. Anything else raises, so callers never mistake an error for an empty
@@ -28,6 +34,7 @@ API_GLOBAL = "https://api.plaud.ai"
 STATUS_OK = 0
 STATUS_REDIRECT = -302
 STATUS_TOKEN_REVOKED = -419
+STATUS_REEXCHANGE_REQUIRED = -420
 STATUS_TOKEN_SOURCE_INVALID = -401
 STATUS_MIGRATED = -1800907
 STATUS_VERSION_CONFLICT = -1800313
@@ -37,7 +44,7 @@ TOKEN_MIN_REMAINING_S = 600
 MAX_PAGES = 500
 
 _WS_ID_RE = re.compile(r"^ws_[A-Za-z0-9_-]+$")
-_JWT_RE = re.compile(r"^eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*$")
+_URT_RE = re.compile(r"^[A-Za-z0-9._~+/=-]{20,4096}$")
 
 try:
     import fcntl
@@ -74,6 +81,10 @@ class AuthInvalid(PlaudError):
 
 class RateLimited(PlaudError):
     pass
+
+
+class _NeedsExchange(Exception):
+    """Workspace refresh refused; only a re-exchange via pld_urt can help."""
 
 
 # --- helpers ---------------------------------------------------------------
@@ -113,20 +124,28 @@ def to_epoch_s(value, fallback_in_s=None, now=None):
 
 
 def parse_login_input(raw):
-    """Parse the `{ws, refresh}` JSON copied from the browser console."""
-    try:
-        data = json.loads(raw.strip().lstrip("﻿"))
-    except (ValueError, AttributeError):
-        raise PlaudError("vstup není JSON ve tvaru {\"ws\": ..., \"refresh\": ...}") from None
-    if not isinstance(data, dict):
-        raise PlaudError("vstup není JSON objekt")
-    ws_id = str(data.get("ws", "")).strip()
-    refresh = re.sub(r"(?i)^bearer\s+", "", str(data.get("refresh", "")).strip())
-    if not _WS_ID_RE.match(ws_id):
-        raise PlaudError("ws chybí nebo nemá tvar ws_…")
-    if not _JWT_RE.match(refresh):
-        raise PlaudError("refresh token chybí nebo nemá tvar JWT")
-    return ws_id, refresh
+    """Return (ws_id or None, pld_urt) from the login input.
+
+    Accepted: the bare `pld_urt` cookie value copied from DevTools, `pld_urt=<value>`,
+    or JSON `{"ws": "ws_…", "urt": "…"}` (ws needed only before the first login).
+    """
+    text = (raw or "").strip().lstrip("﻿").strip()
+    ws_id = None
+    if text.startswith("{"):
+        try:
+            data = json.loads(text)
+        except ValueError:
+            raise PlaudError("vstup vypadá jako JSON, ale není platný") from None
+        if not isinstance(data, dict):
+            raise PlaudError("vstup není JSON objekt")
+        ws_id = str(data.get("ws", "")).strip() or None
+        if ws_id and not _WS_ID_RE.match(ws_id):
+            raise PlaudError("ws nemá tvar ws_…")
+        text = str(data.get("urt", "")).strip()
+    text = re.sub(r"^pld_urt=", "", text).split(";", 1)[0].strip().strip('"')
+    if not _URT_RE.match(text):
+        raise PlaudError("hodnota pld_urt chybí nebo má neplatný tvar")
+    return ws_id, text
 
 
 # --- session store -----------------------------------------------------------
@@ -203,21 +222,21 @@ class PlaudClient:
     # -- low level
 
     @staticmethod
-    def _headers(token):
-        return {
-            "Authorization": "Bearer " + token,
-            "app-platform": "web",
-            "edit-from": "web",
-            "Content-Type": "application/json",
-        }
+    def _headers(token=None, cookies=None):
+        headers = {"app-platform": "web", "edit-from": "web", "Content-Type": "application/json"}
+        if token:
+            headers["Authorization"] = "Bearer " + token
+        if cookies:
+            headers["Cookie"] = "; ".join("{}={}".format(k, v) for k, v in cookies.items())
+        return headers
 
-    def _send(self, method, url, token, params=None, body=None):
-        """Return (http_status, json_body); HTTP 401 comes back as (401, None)."""
+    def _send(self, method, url, token=None, params=None, body=None, cookies=None):
+        """Return (http_status, json_body, response); HTTP 401 comes back as (401, None, resp)."""
         try:
             resp = self.http.request(
                 method,
                 url,
-                headers=self._headers(token),
+                headers=self._headers(token, cookies),
                 params=params,
                 json=body,
                 timeout=30,
@@ -226,7 +245,7 @@ class PlaudClient:
         except requests.RequestException as e:
             raise PlaudError("spojení s Plaud selhalo ({})".format(type(e).__name__)) from None
         if resp.status_code == 401:
-            return 401, None
+            return 401, None, resp
         if resp.status_code == 429:
             raise RateLimited("Plaud omezuje počet volání (HTTP 429)")
         if resp.status_code != 200:
@@ -237,7 +256,15 @@ class PlaudClient:
             raise PlaudError("Plaud vrátil odpověď, která není JSON") from None
         if not isinstance(payload, dict) or "status" not in payload:
             raise PlaudError("Plaud vrátil odpověď bez pole status")
-        return 200, payload
+        return 200, payload, resp
+
+    @staticmethod
+    def _set_cookies(resp):
+        """name -> (value, expires epoch or None) from the response's Set-Cookie headers."""
+        out = {}
+        for c in getattr(resp, "cookies", None) or []:
+            out[c.name] = (c.value, float(c.expires) if c.expires else None)
+        return out
 
     @staticmethod
     def _status_error(payload):
@@ -247,86 +274,133 @@ class PlaudClient:
             return PlaudError("endpoint v3 už pro účet 4.0 nefunguje", status)
         return PlaudError("Plaud vrátil status {} ({})".format(status, msg), status)
 
-    # -- session
-
-    def _do_refresh(self, session):
-        """POST refresh with the stored refresh token; caller holds the lock."""
-        refresh_at = session.get("refresh_expires_at")
-        if refresh_at and refresh_at <= self.now():
-            raise AuthInvalid("přihlášení vypršelo, je potřeba nový refresh token")
-        domain = session.get("api_domain") or API_GLOBAL
-        for _ in range(3):
-            url = "{}/user-app/auth/workspace/refresh/{}".format(domain, session["ws_id"])
-            code, payload = self._send("POST", url, session["refresh_token"], body={})
-            if code == 401:
-                raise AuthInvalid("přihlášení neplatí (refresh odmítnut)")
-            status = payload.get("status")
-            if status == STATUS_REDIRECT:
-                domain = self._redirect_domain(payload)
-                continue
-            if status in (STATUS_TOKEN_REVOKED, STATUS_TOKEN_SOURCE_INVALID):
-                raise AuthInvalid("přihlášení neplatí (status {})".format(status), status)
-            if status != STATUS_OK:
-                raise self._status_error(payload)
-            data = payload.get("data") or {}
-            token = data.get("workspace_token")
-            new_refresh = data.get("refresh_token")
-            if not token or not new_refresh:
-                raise PlaudError("odpověď refresh neobsahuje tokeny")
-            now = self.now()
-            wt_expires_at = to_epoch_s(data.get("wt_expires_at"), data.get("expires_in"), now)
-            if not wt_expires_at or wt_expires_at <= now:
-                # Clock skew must not make every call spend another refresh token.
-                wt_expires_at = now + float(data.get("expires_in") or 3600)
-            fresh = dict(session)
-            fresh.update(
-                {
-                    "api_domain": domain,
-                    "workspace_token": re.sub(r"(?i)^bearer\s+", "", token),
-                    "wt_expires_at": wt_expires_at,
-                    "refresh_token": re.sub(r"(?i)^bearer\s+", "", new_refresh),
-                    "refresh_expires_at": to_epoch_s(
-                        data.get("refresh_expires_at"), data.get("refresh_expires_in"), now
-                    )
-                    or session.get("refresh_expires_at"),
-                    "refreshed_at": now,
-                }
-            )
-            # Persist before anything else: the old refresh token is now spent.
-            self.store.save(fresh)
-            return fresh
-        raise PlaudError("příliš mnoho přesměrování domény")
-
     def _redirect_domain(self, payload):
         domains = (payload.get("data") or {}).get("domains") or {}
         return validate_api_domain(domains.get("api", ""))
 
-    def login(self, ws_id, refresh_token):
-        """Store a refresh token from the browser and mint the first workspace token."""
-        with self.store.locked():
-            seed = {
-                "ws_id": ws_id,
-                "api_domain": API_GLOBAL,
-                "refresh_token": refresh_token,
-                "refresh_expires_at": None,
-                "workspace_token": "",
-                "wt_expires_at": 0,
+    # -- session (every method below runs with the store lock held)
+
+    def _apply_workspace_pair(self, session, domain, data, source):
+        token = data.get("workspace_token")
+        new_refresh = data.get("refresh_token")
+        if not token or not new_refresh:
+            raise PlaudError(
+                "odpověď {} neobsahuje tokeny (klíče: {})".format(source, ", ".join(sorted(data)) or "žádné")
+            )
+        now = self.now()
+        wt_expires_at = to_epoch_s(data.get("wt_expires_at"), data.get("expires_in"), now)
+        if not wt_expires_at or wt_expires_at <= now:
+            # Clock skew must not make every call spend another refresh token.
+            wt_expires_at = now + float(data.get("expires_in") or 3600)
+        fresh = dict(session)
+        fresh.update(
+            {
+                "api_domain": domain,
+                "workspace_token": re.sub(r"(?i)^bearer\s+", "", token),
+                "wt_expires_at": wt_expires_at,
+                "ws_refresh_token": re.sub(r"(?i)^bearer\s+", "", new_refresh),
+                "renewed_at": now,
             }
-            return self._do_refresh(seed)
+        )
+        # Persist before anything else: the previous refresh token is now spent.
+        self.store.save(fresh)
+        return fresh
+
+    def _workspace_refresh(self, session):
+        """POST workspace refresh; raises _NeedsExchange when Plaud wants a re-exchange."""
+        domain = session.get("api_domain") or API_GLOBAL
+        for _ in range(3):
+            url = "{}/user-app/auth/workspace/refresh/{}".format(domain, session["ws_id"])
+            code, payload, _ = self._send("POST", url, token=session["ws_refresh_token"], body={})
+            status = None if payload is None else payload.get("status")
+            if status == STATUS_REDIRECT:
+                domain = self._redirect_domain(payload)
+                continue
+            if code == 401 or status in (
+                STATUS_TOKEN_REVOKED, STATUS_REEXCHANGE_REQUIRED, STATUS_TOKEN_SOURCE_INVALID
+            ):
+                raise _NeedsExchange()
+            if status != STATUS_OK:
+                raise self._status_error(payload)
+            return self._apply_workspace_pair(session, domain, payload.get("data") or {}, "refresh")
+        raise PlaudError("příliš mnoho přesměrování domény")
+
+    def _exchange(self, session):
+        """pld_urt -> new pld_ut (+ rotated pld_urt, pld_vtag) -> new workspace pair."""
+        urt = session.get("user_refresh_token")
+        if not urt:
+            raise AuthInvalid("chybí pld_urt, spusť login")
+        login_at = session.get("login_expires_at")
+        if login_at and login_at <= self.now():
+            raise AuthInvalid("přihlášení vypršelo (30 dní od webového loginu)")
+        domain = session.get("api_domain") or API_GLOBAL
+        for _ in range(3):
+            code, payload, resp = self._send(
+                "POST", domain + "/auth/refresh-user-token", body={}, cookies={"pld_urt": urt}
+            )
+            status = None if payload is None else payload.get("status")
+            if status == STATUS_REDIRECT:
+                domain = self._redirect_domain(payload)
+                continue
+            if code == 401 or status != STATUS_OK:
+                raise AuthInvalid("přihlášení neplatí (výměna pld_urt odmítnuta, status {})".format(status), status)
+            cookies = self._set_cookies(resp)
+            if "pld_ut" not in cookies or "pld_urt" not in cookies:
+                raise PlaudError("výměna nevrátila cookies pld_ut a pld_urt")
+            new_urt, urt_expires = cookies["pld_urt"]
+            session = dict(session, api_domain=domain, user_refresh_token=new_urt,
+                           login_expires_at=urt_expires or session.get("login_expires_at"))
+            self.store.save(session)  # the old pld_urt is spent
+            ws_cookies = {"pld_ut": cookies["pld_ut"][0]}
+            if "pld_vtag" in cookies:
+                ws_cookies["pld_vtag"] = cookies["pld_vtag"][0]
+            url = "{}/user-app/auth/workspace/token/{}".format(domain, session["ws_id"])
+            code, payload, _ = self._send("POST", url, body={}, cookies=ws_cookies)
+            status = None if payload is None else payload.get("status")
+            if code == 401 or status != STATUS_OK:
+                raise AuthInvalid("workspace token po výměně odmítnut (status {})".format(status), status)
+            return self._apply_workspace_pair(session, domain, payload.get("data") or {}, "workspace/token")
+        raise PlaudError("příliš mnoho přesměrování domény")
+
+    def _renew(self, session, exchange_only=False):
+        if not exchange_only and session.get("ws_refresh_token"):
+            try:
+                return self._workspace_refresh(session)
+            except _NeedsExchange:
+                pass
+        return self._exchange(session)
+
+    def login(self, ws_id, user_refresh_token):
+        """Store pld_urt from the browser and mint the first workspace pair."""
+        with self.store.locked():
+            try:
+                base = self.store.load() or {}
+            except PlaudError:
+                base = {}
+            ws = ws_id or base.get("ws_id")
+            if not ws:
+                raise AuthInvalid("chybí ws_id: zadej JSON {\"ws\": \"ws_…\", \"urt\": \"…\"}")
+            seed = {
+                "ws_id": ws,
+                "api_domain": base.get("api_domain") or API_GLOBAL,
+                "user_refresh_token": user_refresh_token,
+                "login_expires_at": None,
+            }
+            return self._exchange(seed)
 
     def session(self):
         with self.store.locked():
             s = self.store.load()
-            if not s or not s.get("refresh_token"):
+            if not s or not (s.get("user_refresh_token") or s.get("ws_refresh_token")):
                 raise AuthInvalid("chybí session, spusť login")
             if (s.get("wt_expires_at") or 0) - self.now() > TOKEN_MIN_REMAINING_S and s.get(
                 "workspace_token"
             ):
                 return s
-            return self._do_refresh(s)
+            return self._renew(s)
 
-    def _refresh_after_reject(self, rejected_token):
-        """Refresh once, unless another process already rotated the pair."""
+    def _renew_after_reject(self, rejected_token, status):
+        """Renew once, unless another process already rotated the pair."""
         with self.store.locked():
             s = self.store.load()
             if not s:
@@ -335,25 +409,25 @@ class PlaudClient:
                 (s.get("wt_expires_at") or 0) > self.now()
             ):
                 return s
-            return self._do_refresh(s)
+            return self._renew(s, exchange_only=(status == STATUS_REEXCHANGE_REQUIRED))
 
     # -- API
 
     def call(self, method, path, params=None, body=None):
         """Call a v4 endpoint and return `data`; raises on any non-zero status."""
         s = self.session()
-        refreshed = False
+        renewed = False
         redirects = 0
         while True:
-            code, payload = self._send(
-                method, s["api_domain"] + path, s["workspace_token"], params=params, body=body
+            code, payload, _ = self._send(
+                method, s["api_domain"] + path, token=s["workspace_token"], params=params, body=body
             )
             status = None if payload is None else payload.get("status")
-            if code == 401 or status == STATUS_TOKEN_REVOKED:
-                if refreshed:
+            if code == 401 or status in (STATUS_TOKEN_REVOKED, STATUS_REEXCHANGE_REQUIRED):
+                if renewed:
                     raise AuthInvalid("přihlášení neplatí ani po obnově tokenu")
-                s = self._refresh_after_reject(s["workspace_token"])
-                refreshed = True
+                s = self._renew_after_reject(s["workspace_token"], status)
+                renewed = True
                 continue
             if status == STATUS_REDIRECT:
                 redirects += 1

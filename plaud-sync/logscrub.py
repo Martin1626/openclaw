@@ -12,7 +12,8 @@ _PATTERNS = [
     (re.compile(r"(?i)bearer\s+[^\s\"',}]+"), "bearer <redacted>"),
     (
         re.compile(
-            r"(?i)([\"']?(?:refresh_token|workspace_token|access_token|refreshToken|token)[\"']?"
+            r"(?i)([\"']?(?:user_refresh_token|ws_refresh_token|refresh_token|workspace_token"
+            r"|access_token|refreshToken|token|pld_urt|pld_ut|pld_vtag)[\"']?"
             r"\s*[:=]\s*[\"']?)[^\s\"',}]+"
         ),
         r"\1<redacted>",

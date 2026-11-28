@@ -3,7 +3,7 @@
 
 Commands:
   plaud_sync.py [sync] [--dry-run] [--max-details N]
-  plaud_sync.py login     # reads {"ws": ..., "refresh": ...} JSON from stdin
+  plaud_sync.py login     # reads the pld_urt cookie value from stdin
   plaud_sync.py status
   plaud_sync.py remind    # send the login reminder now (test)
 
@@ -27,7 +27,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from logscrub import log
+from logscrub import log, scrub
 from plaud_api import (
     AuthInvalid,
     PlaudClient,
@@ -42,6 +42,9 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 VAULT_DIR = Path(os.environ.get("PLAUD_VAULT_DIR", "/home/deploy/.openclaw-gw/workspace/vault/Inbox/Plaud"))
 SESSION_FILE = Path(os.environ.get("PLAUD_SESSION_FILE", str(SCRIPT_DIR / "session.json")))
 REMINDER_FILE = SCRIPT_DIR / "reminder-state.json"
+ALERT_FILE = SCRIPT_DIR / "alert-state.json"
+# A sync failing for this long (not a login problem) is reported on Telegram once a day.
+ALERT_AFTER_S = 3 * 3600
 RUN_LOCK_FILE = SCRIPT_DIR / "sync.lock"
 OPENCLAW_CONFIG = Path(os.environ.get("OPENCLAW_CONFIG", "/home/deploy/.openclaw-gw/openclaw.json"))
 LOCAL_TZ = ZoneInfo("Europe/Prague")
@@ -58,12 +61,8 @@ REMIND_DAYS = (5, 2, 1)
 # The server address stays out of the public repo: `login-ssh.txt` next to the
 # script holds the ssh arguments (e.g. `-p <port> deploy@<host>`).
 LOGIN_SSH_FILE = SCRIPT_DIR / "login-ssh.txt"
-LOGIN_CMD_PREFIX = r"Get-Clipboard | ssh -i $HOME\.ssh\id_ed25519_plaud_login "
-BROWSER_SNIPPET = (
-    "copy(JSON.stringify((s => { const ws = Object.keys(s.byWsId)[0]; "
-    "return { ws, refresh: s.byWsId[ws].refreshToken }; })"
-    "(JSON.parse(localStorage['pld_session.tokens']))))"
-)
+# Forward slashes on purpose: Telegram Markdown eats "\." and Windows OpenSSH accepts "/".
+LOGIN_CMD_PREFIX = "Get-Clipboard | ssh -i $HOME/.ssh/id_ed25519_plaud_login "
 
 _HEX_ID_RE = re.compile(r"^(?:of_|f_)?([0-9a-f]{32})$")
 
@@ -485,13 +484,15 @@ def reminder_text(expires_at, now):
             head,
             "",
             "1) Otevři anonymní okno a přihlas se na https://web.plaud.ai",
-            "2) F12 → Console → vlož a potvrď:",
-            BROWSER_SNIPPET,
+            "2) F12 → Application (Aplikace) → Cookies (Soubory cookie) → položka s plaud.ai",
+            "   Není-li tam pld_urt: smaž řádek pld_ut a stiskni F5 (web si vymění přihlášení).",
+            "   Pak řádek pld_urt → dvojklik na Value (Hodnota) → Ctrl+C",
             "3) Zavři anonymní okno BEZ odhlášení.",
             "4) Ve Windows PowerShellu (ne v Claude) spusť:",
             login_cmd(),
+            "5) Vymaž schránku: Set-Clipboard -Value ' '",
             "",
-            "Token jde ze schránky rovnou na server, nikam ho nevkládej.",
+            "Hodnota jde ze schránky rovnou na server, nikam ji nevkládej.",
         ]
     )
 
@@ -516,7 +517,7 @@ def send_telegram(text):
     cmd = ["docker", "exec", ENRICH_CONTAINER, "openclaw", "message", "send", "--channel", "telegram",
            "--account", "reporter", "--target", target, "-m", text]
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=180)  # CLI start is slow on the 4 GB host
     except (subprocess.TimeoutExpired, OSError) as e:
         log("Připomínka se neodeslala: " + type(e).__name__, err=True)
         return False
@@ -538,7 +539,7 @@ def maybe_remind(store, now, auth_invalid, send=send_telegram, reminder_file=REM
             session = store.load()
     except PlaudError:
         pass
-    expires_at = (session or {}).get("refresh_expires_at")
+    expires_at = (session or {}).get("login_expires_at")
     if rstate.get("for_expiry") != expires_at:
         rstate = {"for_expiry": expires_at, "sent": []}
 
@@ -575,12 +576,12 @@ def _fmt(ts):
 def cmd_login(store):
     raw = sys.stdin.read()
     try:
-        ws_id, refresh = parse_login_input(raw)
-        s = PlaudClient(store).login(ws_id, refresh)
+        ws_id, urt = parse_login_input(raw)
+        s = PlaudClient(store).login(ws_id, urt)
     except PlaudError as e:
         log("Login selhal: " + str(e), err=True)
         return 2
-    log("Přihlášení OK, platí do " + _fmt(s.get("refresh_expires_at")))
+    log("Přihlášení OK, platí do " + _fmt(s.get("login_expires_at")))
     return 0
 
 
@@ -591,8 +592,36 @@ def cmd_status(store):
         log("Session chybí, spusť login.")
         return 1
     log("Workspace token do: " + _fmt(s.get("wt_expires_at")))
-    log("Přihlášení (refresh) do: " + _fmt(s.get("refresh_expires_at")))
+    log("Přihlášení (pld_urt) do: " + _fmt(s.get("login_expires_at")))
     return 0
+
+
+def track_failure(error, now, send=None, alert_file=ALERT_FILE):
+    """Telegram once a day when the sync keeps failing for a non-login reason.
+
+    `error=None` records a successful run and clears the failure streak.
+    """
+    send = send or send_telegram
+    try:
+        st = json.loads(alert_file.read_text(encoding="utf-8")) if alert_file.exists() else {}
+    except ValueError:
+        st = {}
+    if error is None:
+        if st:
+            atomic_write_text(alert_file, "{}")
+        return False
+    st.setdefault("fail_since", now)
+    today = datetime.fromtimestamp(now, tz=LOCAL_TZ).strftime("%Y-%m-%d")
+    sent = False
+    if now - st["fail_since"] >= ALERT_AFTER_S and st.get("notice") != today:
+        text = "Plaud sync nefunguje od {}. Vault zůstává beze změny.\nPoslední chyba: {}".format(
+            _fmt(st["fail_since"]), scrub(str(error))[:300]
+        )
+        if send(text):
+            st["notice"] = today
+            sent = True
+    atomic_write_text(alert_file, json.dumps(st))
+    return sent
 
 
 def run_sync(store, dry_run, max_details):
@@ -608,7 +637,7 @@ def run_sync(store, dry_run, max_details):
                 log("Jiný běh sync ještě neskončil, končím.")
                 return 0
         client = PlaudClient(store)
-        auth_invalid = False
+        auth_invalid, failure = False, None
         try:
             sync(client, VAULT_DIR, dry_run=dry_run, max_details=max_details)
             code = 0
@@ -617,9 +646,11 @@ def run_sync(store, dry_run, max_details):
             auth_invalid, code = True, 3
         except PlaudError as e:
             log("Sync přerušen, vault zůstal beze změny: " + str(e), err=True)
-            code = 4
+            failure, code = e, 4
         if not dry_run:
             maybe_remind(store, time.time(), auth_invalid)
+            if not auth_invalid:  # login problems already have their own reminder
+                track_failure(failure, time.time())
         return code
 
 
@@ -637,7 +668,7 @@ def main(argv=None):
     if args.command == "remind":
         with store.locked():
             s = store.load() or {}
-        exp = s.get("refresh_expires_at")
+        exp = s.get("login_expires_at")
         return 0 if send_telegram(reminder_text(exp if exp and exp > time.time() else None, time.time())) else 1
     return run_sync(store, args.dry_run, args.max_details)
 

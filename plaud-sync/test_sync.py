@@ -210,14 +210,15 @@ def test_reminder_thresholds_send_once_each(store, tmp_path):
 
     sent = []
     rfile = tmp_path / "reminder.json"
-    store.save(valid_session(refresh_expires_at=NOW + 1.5 * 86400))
+    store.save(valid_session(login_expires_at=NOW + 1.5 * 86400))
     send = lambda text: sent.append(text) or True  # noqa: E731
     assert plaud_sync.maybe_remind(store, NOW, False, send=send, reminder_file=rfile)
     assert not plaud_sync.maybe_remind(store, NOW + 60, False, send=send, reminder_file=rfile)
     assert plaud_sync.maybe_remind(store, NOW + 0.6 * 86400, False, send=send, reminder_file=rfile)
     assert len(sent) == 2
     assert "zbývá 1 d" in sent[0] and "web.plaud.ai" in sent[0]
-    assert plaud_sync.login_cmd() in sent[0] and "pld_session.tokens" in sent[0]
+    assert plaud_sync.login_cmd() in sent[0] and "pld_urt" in sent[0]
+    assert "\\" not in sent[0]  # Telegram Markdown would eat backslashes
     assert "eyJ" not in sent[0] and "ws_fixture" not in sent[0]
 
 
@@ -246,3 +247,27 @@ def test_login_cmd_takes_server_address_from_local_file(tmp_path):
     assert plaud_sync.login_cmd(f).endswith("<server>")
     f.write_text("-p 2200 deploy@example.invalid\n", encoding="utf-8")
     assert plaud_sync.login_cmd(f).endswith("id_ed25519_plaud_login -p 2200 deploy@example.invalid")
+
+
+def test_persistent_failure_alerts_once_a_day_after_three_hours(tmp_path):
+    from conftest import NOW
+
+    sent, f = [], tmp_path / "alert.json"
+    send = lambda text: sent.append(text) or True  # noqa: E731
+    err = PlaudError("Plaud vrátil status -1 (invalid request) eyJabc.eyJdef.sig")
+    assert not plaud_sync.track_failure(err, NOW, send=send, alert_file=f)
+    assert not plaud_sync.track_failure(err, NOW + 2 * 3600, send=send, alert_file=f)
+    assert plaud_sync.track_failure(err, NOW + 3 * 3600, send=send, alert_file=f)
+    assert not plaud_sync.track_failure(err, NOW + 4 * 3600, send=send, alert_file=f)
+    assert len(sent) == 1 and "nefunguje" in sent[0] and "eyJ" not in sent[0]
+
+
+def test_successful_run_clears_failure_streak(tmp_path):
+    from conftest import NOW
+
+    sent, f = [], tmp_path / "alert.json"
+    send = lambda text: sent.append(text) or True  # noqa: E731
+    plaud_sync.track_failure(PlaudError("x"), NOW, send=send, alert_file=f)
+    plaud_sync.track_failure(None, NOW + 3600, send=send, alert_file=f)
+    assert not plaud_sync.track_failure(PlaudError("x"), NOW + 4 * 3600, send=send, alert_file=f)
+    assert sent == []
